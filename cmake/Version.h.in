@@ -1,0 +1,3 @@
+#pragma once
+#define Nashella_VERSION "@PROJECT_VERSION@"
+

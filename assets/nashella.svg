@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="shellA" x1="58" y1="52" x2="204" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7DD7FF"/>
+      <stop offset="0.48" stop-color="#4A8DFF"/>
+      <stop offset="1" stop-color="#6A5AE0"/>
+    </linearGradient>
+    <linearGradient id="shellB" x1="92" y1="84" x2="170" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.92"/>
+      <stop offset="1" stop-color="#D7E9FF" stop-opacity="0.18"/>
+    </linearGradient>
+  </defs>
+  <path d="M74 190V76c0-12.15 9.85-22 22-22h10.5c6.1 0 11.9 2.53 16.05 6.99L170 112.5V76c0-12.15 9.85-22 22-22s22 9.85 22 22v114c0 12.15-9.85 22-22 22h-10.5c-6.1 0-11.9-2.53-16.05-6.99L118 153.5V190c0 12.15-9.85 22-22 22s-22-9.85-22-22Z" fill="url(#shellA)"/>
+  <path d="M100 76v104.5c0 1.93 2.35 2.88 3.69 1.49l57.1-59.33c2.02-2.1 5.38-2.08 7.38.04L214 171V76" stroke="url(#shellB)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M70 182c18.5 20.5 45.2 33 74 33 20.8 0 40.2-6.5 56.2-17.7" stroke="#93D8FF" stroke-opacity="0.55" stroke-width="5.5" stroke-linecap="round"/>
+  <circle cx="200.5" cy="197" r="6" fill="#A7ECFF"/>
+</svg>

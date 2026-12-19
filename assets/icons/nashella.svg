@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="g1" x1="48" y1="44" x2="212" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6CCBFF"/>
+      <stop offset="0.55" stop-color="#3A86E8"/>
+      <stop offset="1" stop-color="#5B5BD6"/>
+    </linearGradient>
+    <linearGradient id="g2" x1="78" y1="72" x2="186" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#DCEBFF" stop-opacity="0.75"/>
+    </linearGradient>
+  </defs>
+  <!-- Abstract shell mark: layered arc forming an "N/shell" -->
+  <path d="M72 188V78c0-10 8-18 18-18h10c6 0 11 2 15 7l55 68V78c0-10 8-18 18-18s18 8 18 18v110c0 10-8 18-18 18h-10c-6 0-11-2-15-7l-55-68v57c0 10-8 18-18 18s-18-8-18-18Z" fill="url(#g1)"/>
+  <path d="M170 86v82l-60-74c-2.5-3.1-6.2-4.9-10.2-4.9H90c-5 0-9 4-9 9v90" stroke="url(#g2)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M188 180c-18 10-39 16-60 16-43 0-80-24-99-60" stroke="#7DD3FF" stroke-opacity="0.55" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="188" cy="180" r="5.5" fill="#9AE6FF"/>
+</svg>
