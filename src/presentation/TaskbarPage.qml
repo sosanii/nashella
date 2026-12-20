@@ -20,6 +20,7 @@ Item {
         if (style === "islands" && !islandsAvailable) return
         if (style === "detached" && !widthAvailable) return
         if (style === panelStyle || (style === "islands" && !islandsAvailable)) return
+        if (applyQueued || applying || system.pending) return
         if (panelStyle === "detached") separateThickness = thickness
         if (panelStyle === "islands") islandThickness = thickness
         islands = style === "islands"
@@ -38,6 +39,9 @@ Item {
     property bool autoHide: system ? system.autoHide : false
     property bool readyToApply: false
     property bool applyQueued: false
+    readonly property bool applying: system ? system.applying : false
+    property string _autoRetrySignature: ""
+    property var _applyTarget: null
     readonly property color accent: theme.accent
 
     Component.onCompleted: readyToApply = true
@@ -55,9 +59,10 @@ Item {
     }
     function applyNow() {
         if (!applyQueued || !canApply || !system || !system.available) return
-        if (system.pending) { liveApply.restart(); return }
-        applyQueued = false
+        if (system.pending || system.applying) { liveApply.restart(); return }
         liveApply.stop()
+        _applyTarget = {edge: page.edge, detached: page.detached, transparency: Math.round(page.transparency), autoHide: page.autoHide, widthPercent: Math.round(page.widthPercent), thickness: page.thickness, islands: page.islands}
+        applyQueued = false
         system.apply(page.edge, page.detached, Math.round(page.transparency),
                      page.autoHide, Math.round(page.widthPercent), page.thickness, page.islands)
     }
@@ -70,8 +75,62 @@ Item {
     Connections {
         target: page.system
         function onChanged() {
-            if (page.applyQueued && !page.system.pending) liveApply.restart()
-            if (!page.applyQueued && !page.system.pending) {
+            // Если во время применения пользователь менял настройки - применяем ещё раз.
+            // Если целевое состояние уже совпало с подтверждённым, очищаем очередь.
+            if (page.applyQueued && !page.system.pending && !page.system.applying) {
+                const same = page.edge === page.system.edge
+                    && page.detached === page.system.detached
+                    && Math.round(page.transparency) === page.system.transparency
+                    && page.autoHide === page.system.autoHide
+                    && Math.round(page.widthPercent) === page.system.widthPercent
+                    && page.thickness === page.system.thickness
+                    && page.islands === page.system.islands
+                if (same) {
+                    page.applyQueued = false
+                    page._autoRetrySignature = ""
+                } else {
+                    const sig = page.edge + "|" + page.detached + "|" + Math.round(page.transparency) + "|"
+                        + page.autoHide + "|" + Math.round(page.widthPercent) + "|" + page.thickness + "|" + page.islands
+                    if (sig === page._autoRetrySignature) {
+                        // Уже пробовали применить это состояние после завершения транзакции; не зацикливаемся.
+                        page.applyQueued = false
+                        page._autoRetrySignature = ""
+                    } else {
+                        page._autoRetrySignature = sig
+                        page.liveApply.restart()
+                        return
+                    }
+                }
+            }
+            // Если только что завершённый apply не привёл систему к целевому
+            // состоянию (fail/refuse/rollback), планируем один отложенный retry.
+            if (_applyTarget && !page.system.pending && !page.system.applying) {
+                const same = page.edge === _applyTarget.edge
+                    && page.detached === _applyTarget.detached
+                    && Math.round(page.transparency) === _applyTarget.transparency
+                    && page.autoHide === _applyTarget.autoHide
+                    && Math.round(page.widthPercent) === _applyTarget.widthPercent
+                    && page.thickness === _applyTarget.thickness
+                    && page.islands === _applyTarget.islands
+                if (!same) {
+                    const sig = _applyTarget.edge + "|" + _applyTarget.detached + "|" + _applyTarget.transparency + "|"
+                        + _applyTarget.autoHide + "|" + _applyTarget.widthPercent + "|" + _applyTarget.thickness + "|" + _applyTarget.islands
+                    if (sig === page._autoRetrySignature) {
+                        _applyTarget = null
+                        page._autoRetrySignature = ""
+                    } else {
+                        page._autoRetrySignature = sig
+                        page.applyQueued = true
+                        page.liveApply.restart()
+                        return
+                    }
+                } else {
+                    _applyTarget = null
+                }
+            }
+            // Синхронизируем локальные свойства только когда нет queued, нет активного применения и нет ожидающего целевого состояния
+            if (!_applyTarget && !page.applyQueued && !page.system.pending && !page.system.applying) {
+                page._autoRetrySignature = ""
                 page.edge = page.system.edge
                 page.detached = page.system.detached
                 page.transparency = page.system.transparency
@@ -150,28 +209,7 @@ Item {
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
                 color: theme.muted
-            }
-
-            Flow {
-                objectName: "appearanceMonitor"
-                Layout.fillWidth: true
-                spacing: 8
-                visible: (page.system && page.system.appearanceMonitors ? page.system.appearanceMonitors.length : 0) > 1
-                Repeater {
-                    model: page.system && page.system.appearanceMonitors ? page.system.appearanceMonitors : []
-                    Choice {
-                        required property var modelData
-                        required property int index
-                        objectName: "appearanceMonitor_" + index
-                        text: "Монитор " + (index + 1)
-                        selected: !!page.system && page.system.selectedAppearanceMonitor === modelData.id
-                        enabled: !page.applyQueued && !(page.system && page.system.pending)
-                        onClicked: page.system.selectAppearanceMonitor(modelData.id)
-                        ToolTip.visible: hovered
-                        ToolTip.text: modelData.label
-                    }
-                }
-            }
+            }            }
 
             Rectangle {
                 id: desktop
@@ -264,6 +302,7 @@ Item {
                                 opacity: enabled ? 1 : 0.45
                                 selected: page.edge === modelData.key
                                 onClicked: {
+                                    if (applyQueued || applying || system.pending) return
                                     page.edge = modelData.key
                                     if (page.edge !== "bottom") page.autoHide = false
                                     page.scheduleApply()
@@ -341,7 +380,7 @@ Item {
                         from: 40; to: 100; stepSize: 1; value: page.widthPercent
                         enabled: page.widthAvailable && !page.autoHide
                         opacity: enabled ? 1 : 0.45
-                        onMoved: { page.widthPercent = value; if (!widthSlider.pressed) page.scheduleApply() }
+                        onMoved: { page.widthPercent = value }
                         onPressedChanged: if (!pressed) page.sliderReleased()
                         Accessible.name: page.vertical ? "Высота панели" : "Ширина панели"
                     }
@@ -371,7 +410,7 @@ Item {
                         from: 48; to: 96; stepSize: 2; value: page.thickness
                         enabled: page.thicknessAvailable && !page.autoHide
                         opacity: enabled ? 1 : 0.45
-                        onMoved: { page.thickness = Math.round(value); if (!thicknessSlider.pressed) page.scheduleApply() }
+                        onMoved: { page.thickness = Math.round(value) }
                         onPressedChanged: if (!pressed) page.sliderReleased()
                         Accessible.name: "Толщина панели"
                     }
@@ -391,7 +430,7 @@ Item {
                         id: transparencySlider
                         Layout.fillWidth: true
                         from: 0; to: 100; value: page.transparency; stepSize: 1
-                        onMoved: { page.transparency = value; if (!transparencySlider.pressed) page.scheduleApply() }
+                        onMoved: { page.transparency = value }
                         onPressedChanged: if (!pressed) page.sliderReleased()
                         Accessible.name: "Прозрачность панели"
                         implicitHeight: 30
@@ -415,6 +454,7 @@ Item {
                         enabled: page.edge === "bottom"
                         opacity: enabled ? 1 : 0.45
                         onToggled: {
+                            if (applyQueued || applying || system.pending) return
                             page.autoHide = checked
                             page.scheduleApply()
                         }
@@ -426,7 +466,7 @@ Item {
             Choice {
                 text: "Сбросить настройки панели"
                 Layout.fillWidth: true
-                enabled: page.system && !page.system.pending
+                enabled: page.system && !page.system.pending && !page.applying
                 onClicked: {
                     liveApply.stop()
                     page.applyQueued = false
@@ -443,4 +483,3 @@ Item {
             Item { implicitHeight: 8 }
         }
     }
-}

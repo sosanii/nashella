@@ -34,6 +34,7 @@ private:
     QQueue<QByteArray> replies_;
     QHash<QString,unsigned> placements_;
     bool stopping_=false;
+    bool readingOutput_=false;
     unsigned processEpoch_=0;
     QString placementFailure_;
     bool placementPreserved_=false;

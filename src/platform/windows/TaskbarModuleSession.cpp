@@ -69,6 +69,8 @@ void TaskbarModuleSession::deferLoss(const QString& device,unsigned serial) {
     },Qt::QueuedConnection);
 }
 void TaskbarModuleSession::readOutput() {
+    if (readingOutput_) return; // Не входить реентратно из readyRead + waitForReadyRead
+    readingOutput_ = true;
     while(host_.canReadLine()) {
         const auto line=host_.readLine(1024).trimmed();
         const auto fields=line.split(' ');
@@ -84,6 +86,7 @@ void TaskbarModuleSession::readOutput() {
         if(replies_.size()>=64)replies_.dequeue();
         replies_.enqueue(line);
     }
+    readingOutput_ = false;
 }
 TaskbarModuleSession::~TaskbarModuleSession() { QString ignored; stop(ignored); }
 bool TaskbarModuleSession::waitForLine(const QByteArray& expected) {
@@ -187,7 +190,7 @@ bool TaskbarModuleSession::stop(QString& error) {
         stopping_=false;
         error = QStringLiteral("Модуль панели ещё не подтвердил восстановление."); return false;
     }
-    placements_.clear();replies_.clear();stopping_=false;
+    placements_.clear();replies_.clear();readingOutput_=false;stopping_=false;
     return true;
 }
 bool TaskbarModuleSession::configureComponents(bool taskViewLeft,int gap,unsigned trayOrder,QString& error) {

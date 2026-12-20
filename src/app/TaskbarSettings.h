@@ -30,6 +30,7 @@ class TaskbarSettings final : public QObject {
     Q_PROPERTY(bool islands READ islands NOTIFY changed)
     Q_PROPERTY(int transparency READ transparency NOTIFY changed)
     Q_PROPERTY(bool pending READ pending NOTIFY changed)
+    Q_PROPERTY(bool applying READ applying NOTIFY changed)
     Q_PROPERTY(bool resumeAtLogin READ resumeAtLogin WRITE setResumeAtLogin NOTIFY changed)
     Q_PROPERTY(QString status READ status NOTIFY changed)
 public:
@@ -53,6 +54,7 @@ public:
     bool islands() const { return islands_; }
     int transparency() const { return transparency_; }
     bool pending() const { return pending_; }
+    bool applying() const { return applying_; }
     QString status() const { return status_; }
     bool resumeAtLogin() const { return resumeAtLogin_; }
     Q_INVOKABLE void setResumeAtLogin(bool enabled);
@@ -91,7 +93,7 @@ private:
     QVariantMap activeComponents_,confirmedComponents_;
     QSet<QString> appearanceComponents_,legacyTrayComponents_;
     QHash<QString,QStringList> componentCatalogue_;
-    bool available_ = false, autoHide_ = false, pending_ = false;
+    bool available_ = false, autoHide_ = false, pending_ = false, applying_ = false;
     QString status_;
     QString edge_ = "bottom";
     bool detached_ = false;

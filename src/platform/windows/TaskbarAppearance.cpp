@@ -269,15 +269,17 @@ struct TaskbarAppearance::Impl {
     bool moduleReady{};
     QObject eventContext;
     HWINEVENTHOOK locationHook{};
+    TaskbarAppearance* owner{};
     QTimer edgeRepairTimer;
     int pendingEdge = -1;
     unsigned edgeRepairAttempts = 0;
-    bool detached{}, islands{}, refreshQueued{};
+    bool detached{}, islands{}, refreshQueued{}, m_styleReapPending{};
+    QString m_styleReapDev;
     inline static Impl* active{};
     void stopEdgeRepair() { edgeRepairTimer.stop(); pendingEdge = -1; edgeRepairAttempts = 0; }
     void repairPendingEdge() {
         if (pendingEdge < 0) return;
-        if (currentEdge() == pendingEdge || ++edgeRepairAttempts > 20) { stopEdgeRepair(); return; }
+        if (currentEdge() == pendingEdge || ++edgeRepairAttempts > 5) { stopEdgeRepair(); return; }
         // Explorer can rebuild its XAML tree asynchronously and silently drop
         // the relocation. Keep re-sending the requested edge for a short window.
         for (const HWND hwnd : taskbarWindows()) sendEdge(hwnd, pendingEdge);
@@ -324,9 +326,74 @@ struct TaskbarAppearance::Impl {
         for (const auto& snapshot : self->snapshots) if (snapshot.hwnd == hwnd) { ours = true; break; }
         if (!ours) return;
         self->refreshQueued = true;
-        QMetaObject::invokeMethod(&self->eventContext, [self] {
-            self->refreshQueued = false;
-            if (active == self) self->updateRegions();
+        QMetaObject::invokeMethod(&self->eventContext, [self, hwnd] {
+        self->refreshQueued = false;
+        if (active != self) return;
+        self->updateRegions();
+        // Панель изменила геометрию (скрылась/показалась автоскрытием, переместилась).
+        // Если сохранённый стиль для этого монитора больше не совпадает с текущим
+        // (например, панель вернулась в системный вид после autohide), делаем один
+        // защищённый повторный apply текущего профиля. Новый фоновый цикл не создаём.
+        if (self->moduleReady && self->owner) self->reapplyIfStyleLost(hwnd);
+        }, Qt::QueuedConnection);
+    }
+    void reapplyIfStyleLost(HWND hwnd) {
+        MONITORINFOEXW monitor{}; monitor.cbSize = sizeof(monitor);
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!mon || !GetMonitorInfoW(mon, &monitor)) return;
+        QString device = QString::fromWCharArray(monitor.szDevice);
+        if (device.isEmpty()) return;
+        auto it = profiles.find(device);
+        if (it == profiles.end()) return;
+        const auto& p = it->second;
+        // Проверяем все признаки кастомного стиля, а не только alpha.
+        // Если хоть один не совпадает с сохранённым профилем — стиль потерян.
+        bool styleLost = false;
+
+        // 1. Прозрачность (alpha)
+        BYTE alpha{}; COLORREF key{}; DWORD flags{};
+        const bool layered = GetLayeredWindowAttributes(hwnd, &key, &alpha, &flags) != 0 && (flags & LWA_ALPHA);
+        const BYTE expectedAlpha = static_cast<BYTE>((255 * (100 - p.transparency) + 50) / 100);
+        if (!layered || alpha != expectedAlpha) styleLost = true;
+
+        // 2. Сторона панели (edge) — через реальные границы окна
+        if (!styleLost) {
+            RECT rect{}; if (GetWindowRect(hwnd, &rect)) {
+                int curEdge = -1;
+                MONITORINFOEXW m2{}; m2.cbSize = sizeof(m2);
+                if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &m2)) {
+                    const auto& screen = m2.rcMonitor;
+                    const bool horizontal = rect.right - rect.left >= rect.bottom - rect.top;
+                    if (horizontal) {
+                        const auto topGap = std::labs(rect.top - screen.top);
+                        const auto bottomGap = std::labs(screen.bottom - rect.bottom);
+                        curEdge = topGap < bottomGap ? ABE_TOP : ABE_BOTTOM;
+                    } else {
+                        const auto leftGap = std::labs(rect.left - screen.left);
+                        const auto rightGap = std::labs(screen.right - rect.right);
+                        curEdge = leftGap < rightGap ? ABE_LEFT : ABE_RIGHT;
+                    }
+                }
+                int requested = p.edge == "left" ? ABE_LEFT : p.edge == "top" ? ABE_TOP
+                    : p.edge == "right" ? ABE_RIGHT : ABE_BOTTOM;
+                if (curEdge != requested) styleLost = true;
+            }
+        }
+
+        if (!styleLost) return; // Стиль цел — повторный apply не нужен
+        if (m_styleReapPending) return; // уже запланирован один повторный apply
+
+        m_styleReapPending = true;
+        m_styleReapDev = device;
+        QMetaObject::invokeMethod(&eventContext, [this] {
+            m_styleReapPending = false;
+            if (active != this) return;
+            auto it = profiles.find(m_styleReapDev);
+            if (it == profiles.end()) return;
+            const auto& p = it->second;
+            QString error;
+            if (owner) owner->applyMonitor(m_styleReapDev, p.edge, p.detached, p.transparency,
+                                           p.widthPercent, p.thickness, p.islands, error);
         }, Qt::QueuedConnection);
     }
     void unhook() {
@@ -337,6 +404,7 @@ struct TaskbarAppearance::Impl {
     ~Impl() { stopEdgeRepair(); unhook(); if (stop) CloseHandle(stop); }
 };
 TaskbarAppearance::TaskbarAppearance() : impl_(std::make_unique<Impl>()) {
+    impl_->owner = this;
     impl_->edgeRepairTimer.setTimerType(Qt::CoarseTimer);
     QObject::connect(&impl_->edgeRepairTimer, &QTimer::timeout, &impl_->eventContext,
                      [this] { impl_->repairPendingEdge(); });
@@ -467,11 +535,21 @@ bool TaskbarAppearance::apply(const QString& edge, bool detached, int transparen
         RECT rect{};
         if (!GetWindowRect(hwnd, &rect)) { error = QStringLiteral("Не удалось прочитать размер панели."); break; }
         const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetLastError(0);
-        const auto previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED);
-        if ((!previous && GetLastError()) || !SetLayeredWindowAttributes(hwnd, 0,
-            static_cast<BYTE>((255 * (100 - transparency) + 50) / 100), LWA_ALPHA)) {
-            error = QStringLiteral("Windows отклонила прозрачность панели."); break;
+        const BYTE expectedAlpha = static_cast<BYTE>((255 * (100 - transparency) + 50) / 100);
+        bool needLayered = true;
+        if ((style & WS_EX_LAYERED) != 0) {
+            BYTE curAlpha{}; COLORREF curKey{}; DWORD curFlags{};
+            if (GetLayeredWindowAttributes(hwnd, &curKey, &curAlpha, &curFlags) &&
+                curAlpha == expectedAlpha && (curFlags & LWA_ALPHA)) {
+                needLayered = false; // Already has correct layered attributes: no churn, no flicker.
+            }
+        }
+        if (needLayered) {
+            SetLastError(0);
+            const auto previous = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED);
+            if ((!previous && GetLastError()) || !SetLayeredWindowAttributes(hwnd, 0, expectedAlpha, LWA_ALPHA)) {
+                error = QStringLiteral("Windows отклонила прозрачность панели."); break;
+            }
         }
     }
     for (const auto hwnd : windows) {
@@ -483,23 +561,45 @@ bool TaskbarAppearance::apply(const QString& edge, bool detached, int transparen
     if (error.isEmpty()) {
         const bool standard = !detached && !islands && thickness == 48 && widthPercent == 100;
         if (d.moduleReady) {
-            if (!d.module.apply(detached ? widthPercent : 100, edge, thickness, islands, detached, error)) {
-                QString ignored; restore(ignored); return false;
+            QSet<QString> appliedDevices;
+            for (const auto& snapshot : d.snapshots) {
+                if (!valid(snapshot)) continue;
+                MONITORINFOEXW mi{}; mi.cbSize = sizeof(mi);
+                const auto mon = MonitorFromWindow(snapshot.hwnd, MONITOR_DEFAULTTONULL);
+                if (!mon || !GetMonitorInfoW(mon, &mi)) continue;
+                const QString device = QString::fromWCharArray(mi.szDevice);
+                if (device.isEmpty() || appliedDevices.contains(device)) continue;
+                appliedDevices.insert(device);
+                if (!d.module.apply(detached ? widthPercent : 100, edge, thickness, islands, detached, error, device)) {
+                    QString ignored; restore(ignored); return false;
+                }
+            }
+            // Fallback: if we couldn't resolve devices, try global apply.
+            if (appliedDevices.isEmpty()) {
+                if (!d.module.apply(detached ? widthPercent : 100, edge, thickness, islands, detached, error)) {
+                    QString ignored; restore(ignored); return false;
+                }
             }
         } else if (!standard || edge != "bottom") {
-            error = QStringLiteral("Собственный native-модуль недоступен: прозрачность применена, расположение и размер не изменены.");
+            error = QStringLiteral("This Windows build does not support the selected native taskbar style.");
         }
     }
     // Edge confirmation is async when the module owns the move (0x5ca/native
     // layout). A blocking wait here freezes the UI and a timeout would roll back
     // an already-applied config; keep the hard check only for the legacy path.
-    if (!d.moduleReady) {
-        if (!waitForEdge(requested, 1500)) error = QStringLiteral("Windows не подтвердила расположение панели.");
-    } else {
-        waitForEdge(requested, 0);
-        d.pendingEdge = requested;
-        d.edgeRepairAttempts = 0;
-        d.edgeRepairTimer.start(250);
+    // Если край не менялся, не шлём 0x5ca и не запускаем edgeRepairTimer —
+    // это исключает черное мигание при изменениях только ширины/прозрачности.
+    if (requested != currentEdge()) {
+        if (!d.moduleReady) {
+            if (!waitForEdge(requested, 1500)) error = QStringLiteral("Windows не подтвердила расположение панели.");
+        } else {
+            waitForEdge(requested, 0);
+            if (currentEdge() != requested) {
+                d.pendingEdge = requested;
+                d.edgeRepairAttempts = 0;
+                d.edgeRepairTimer.start(250);
+            }
+        }
     }
     if (d.detached != detached || d.islands != islands)
         for (auto& snapshot : d.snapshots) snapshot.regionApplied = false;
@@ -540,29 +640,52 @@ bool TaskbarAppearance::applyMonitor(const QString& device, const QString& edge,
         MONITORINFOEXW monitor{}; monitor.cbSize = sizeof(monitor);
         if (!GetMonitorInfoW(MonitorFromWindow(snapshot.hwnd, MONITOR_DEFAULTTONULL), &monitor) || device != QString::fromWCharArray(monitor.szDevice)) continue;
         const bool standard = !detached && !islands && thickness == 48 && widthPercent == 100;
+        // Устанавливаем прозрачность ДО геометрии: если прозрачность не принята,
+        // геометрия не меняется, нет частично применённого состояния и нет мигания.
+        const auto style=GetWindowLongPtrW(snapshot.hwnd,GWL_EXSTYLE);
+        const BYTE expectedAlpha = static_cast<BYTE>((255 * (100 - transparency) + 50) / 100);
+        // Сохраняем исходный alpha для локального rollback при последующем失败.
+        const BYTE originalAlpha = snapshot.alpha;
+        const DWORD originalAlphaFlags = snapshot.alphaFlags;
+        auto rollbackAlpha = [&]() {
+            if (originalAlphaFlags & LWA_ALPHA)
+                SetLayeredWindowAttributes(snapshot.hwnd, 0, originalAlpha, LWA_ALPHA);
+            else
+                SetLayeredWindowAttributes(snapshot.hwnd, 0, originalAlpha, 0);
+        };
+        bool needLayered = true;
+        if ((style & WS_EX_LAYERED) != 0) {
+            BYTE curAlpha{}; COLORREF curKey{}; DWORD curFlags{};
+            if (GetLayeredWindowAttributes(snapshot.hwnd, &curKey, &curAlpha, &curFlags) &&
+                curAlpha == expectedAlpha && (curFlags & LWA_ALPHA)) {
+                needLayered = false;
+            }
+        }
+        if (needLayered) {
+            SetLastError(0);const auto previous=SetWindowLongPtrW(snapshot.hwnd,GWL_EXSTYLE,style|WS_EX_LAYERED);
+            if ((!previous && GetLastError()) || !SetLayeredWindowAttributes(snapshot.hwnd, 0, expectedAlpha, LWA_ALPHA)) {
+                error = QStringLiteral("Windows rejected monitor transparency."); return false;
+            }
+        }
         if (d.moduleReady) {
-            if (!d.module.apply(detached ? widthPercent : 100, edge, thickness, islands, detached, error, device)) return false;
-            d.pendingEdge = requested;
-            d.edgeRepairAttempts = 0;
-            d.edgeRepairTimer.start(250);
+            if (!d.module.apply(detached ? widthPercent : 100, edge, thickness, islands, detached, error, device)) { rollbackAlpha(); return false; }
+            // Точечный per-monitor edge nudge: не трогаем глобальный edgeRepairTimer,
+            // чтобы не перекидывать edge на других мониторах.
+            const int current = touchingEdge(snapshot.hwnd) >= 0 ? touchingEdge(snapshot.hwnd) : edgeFromWindow(snapshot.hwnd);
+            if (requested != current) sendEdge(snapshot.hwnd, requested);
         } else if (!standard || edge != "bottom") {
             // Transparency is a native window attribute and still applies; any
             // custom geometry needs the verified XAML adapter.
-            error = QStringLiteral("Собственный native-модуль недоступен: прозрачность применена только для стандартной нижней панели.");
-            return false;
-        }
-        const auto style=GetWindowLongPtrW(snapshot.hwnd,GWL_EXSTYLE);
-        SetLastError(0);const auto previous=SetWindowLongPtrW(snapshot.hwnd,GWL_EXSTYLE,style|WS_EX_LAYERED);
-        if ((!previous && GetLastError()) || !SetLayeredWindowAttributes(snapshot.hwnd, 0, static_cast<BYTE>((255 * (100 - transparency) + 50) / 100), LWA_ALPHA)) {
-            error = QStringLiteral("Windows rejected monitor transparency."); return false;
+            error = QStringLiteral("Собственный native-модуль недоступен: прозрачность применена только для стандартной нижней панели."); rollbackAlpha(); return false;
         }
         BYTE alpha{};COLORREF key{};DWORD flags{};
         if(!GetLayeredWindowAttributes(snapshot.hwnd,&key,&alpha,&flags) || !(flags&LWA_ALPHA) || alpha!=(255*(100-transparency)+50)/100) {
-            error=QStringLiteral("Windows не подтвердила прозрачность выбранной панели.");return false;
+            error=QStringLiteral("Windows не подтвердила прозрачность выбранной панели."); rollbackAlpha(); return false;
         }
-        snapshot.detached = detached; snapshot.islands = islands; snapshot.regionApplied = false;snapshot.configured=true;
+        if (snapshot.detached != detached || snapshot.islands != islands) snapshot.regionApplied = false;
+        snapshot.detached = detached; snapshot.islands = islands; snapshot.configured=true;
         d.updateRegions();
-        if(!islands && !snapshot.regionApplied && !d.moduleReady){error=QStringLiteral("Windows не подтвердила форму выбранной панели.");return false;}
+        if(!islands && !snapshot.regionApplied && !d.moduleReady){error=QStringLiteral("Windows не подтвердила форму выбранной панели."); rollbackAlpha(); return false;}
         d.profiles[device]={edge,detached,islands,transparency,widthPercent,thickness};
         return true;
     }

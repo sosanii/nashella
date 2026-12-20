@@ -7,7 +7,6 @@
 #include "platform/windows/TaskbarRuntime.h"
 #include <QTimer>
 #include <QScopedValueRollback>
-#include <QEventLoop>
 #include <QSettings>
 #include <QGuiApplication>
 #include <QScreen>
@@ -19,6 +18,13 @@
 #include <QDir>
 #include <QDebug>
 #include <algorithm>
+#include <QThread>
+#include <QElapsedTimer>
+#include <QCoreApplication>
+#include <QEventLoop>
+#include <chrono>
+#include <windows.h>
+#include <shellapi.h>
 
 namespace {
 bool legacyComponentConfiguration(const QVariantMap& configuration);
@@ -68,6 +74,12 @@ bool validAppearance(const QJsonObject& value) {
 // was available. Detached panels, width and UIA-derived islands work on unknown
 // builds through native window geometry/regions; vertical edges and a
 // non-standard thickness still need the verified XAML root.
+static QString monitorId(const QScreen* screen) {
+    if (!screen) return {};
+    const auto g = screen->geometry();
+    return QString("%1|%2|%3|%4|%5").arg(screen->name()).arg(g.x()).arg(g.y()).arg(g.width()).arg(g.height());
+}
+
 void adaptToInstalledBuild(QString& edge, bool& detached, bool& islands, int& width, int& thickness) {
     using Nashella::platform::TaskbarModuleSession;
     if (!TaskbarModuleSession::available()) {
@@ -75,437 +87,198 @@ void adaptToInstalledBuild(QString& edge, bool& detached, bool& islands, int& wi
     }
     const bool layout = TaskbarModuleSession::layoutAvailable();
     if (!layout && (edge == "left" || edge == "right")) edge = "bottom";
-    if (islands) detached = true; // UIA-derived island masks work on any build.
+    if (islands) detached = true;
     if (!detached) { width = 100; thickness = 48; }
-    // A non-standard thickness reflows Explorer's own XAML frame through the
-    // runtime-discovered root; only a missing native module degrades it below.
-    if (width < 40 || width > 100) width = 100;
 }
-QString monitorId(const QScreen* screen) {
-    for (const auto& entry : Nashella::platform::TaskbarRuntime::monitors()) {
-        const auto monitor = entry.toMap();
-        if (monitor.value("device").toString() == screen->name()) return monitor.value("id").toString();
+
+bool changeHide(bool enabled) {
+    if (!Nashella::platform::requestTaskbarAutoHide(enabled)) return false;
+    QElapsedTimer timer; timer.start();
+    while (timer.elapsed() < 1500) {
+        const auto cur = Nashella::platform::taskbarAutoHide();
+        if (cur && *cur == enabled) return true;
+        QThread::msleep(50);
+        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 10);
     }
-    return {}; // No persistent identity: do not guess another monitor's profile.
-}
-QStringList resumeOwners() {
-    return Nashella::platform::TaskbarRuntime::panelOwners();
+    const auto cur = Nashella::platform::taskbarAutoHide();
+    return cur && *cur == enabled;
 }
 }
 
 TaskbarSettings::TaskbarSettings(QObject* parent) : QObject(parent) {
-    const auto componentLost=[this](const QString& device) {
-        if(appearanceTransaction_)return; // The transaction verifies its own replay/rollback.
-        QString target;
-        for(const auto& entry:layoutMonitors())if(entry.toMap()["device"].toString()==device)target=entry.toMap()["id"].toString();
-        if(!activeComponents_.contains(target))return;
-        ++resumeEpoch_; // Loss must not let an older stability timer replenish replay.
-        activeComponents_.remove(target);restored_=false;
-        appearanceComponents_.remove(target);legacyTrayComponents_.remove(target);componentCatalogue_.remove(device);
-        if(activeComponentMonitor_==target){activeComponentConfiguration_.clear();activeComponentMonitor_.clear();}
-        status_=QStringLiteral("Explorer восстановил штатные позиции. Подтверждённый порядок сохранён; автоматический повтор в этом сеансе отключён.");emit changed();
-    };
-    componentSession_.componentLost=componentLost;appearance_.setComponentLossHandler(componentLost);
-    connect(qGuiApp, &QGuiApplication::screenAdded, this, [this] { componentCatalogue_.clear();emit changed(); });
-    connect(qGuiApp, &QGuiApplication::screenRemoved, this, [this] { componentCatalogue_.clear();emit changed(); });
-    connect(qGuiApp, &QGuiApplication::primaryScreenChanged, this, [this] { componentCatalogue_.clear();emit changed(); });
-    const auto state = Nashella::platform::taskbarAutoHide();
-    available_ = state.has_value();
-    autoHide_ = state.value_or(false);
-    resumeAtLogin_ = Nashella::platform::TaskbarRuntime::loginResumeEnabled();
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
-    confirmedComponents_=readConfirmedComponents(settings);
-    const auto edge = settings.value("edge", "bottom").toString();
-    if (edge == "top" || edge == "bottom" || edge == "left" || edge == "right") edge_ = edge;
-    detached_ = settings.value("detached", false).toBool();
-    bool ok = false;
-    const auto transparency = settings.value("transparency", 35).toInt(&ok);
-    if (ok && transparency >= 0 && transparency <= 100) transparency_ = transparency;
-    const int savedWidth = settings.value("widthPercent", 100).toInt();
-    if (savedWidth >= 40 && savedWidth <= 100) widthPercent_ = savedWidth;
-    const int savedThickness = settings.value("thickness", 48).toInt();
-    if (savedThickness >= 48 && savedThickness <= 96) thickness_ = savedThickness;
-    islands_ = settings.value("islands", false).toBool();
-    if (islands_) detached_ = true;
-    if (!detached_) thickness_ = 48;
-    adaptToInstalledBuild(edge_, detached_, islands_, widthPercent_, thickness_);
-    for (const auto& entry : appearanceMonitors()) {
-        const auto monitor = entry.toMap();
-        if (monitor["primary"].toBool()) { selectAppearanceMonitor(monitor["id"].toString()); break; }
-    }
-}
-TaskbarSettings::~TaskbarSettings() = default;
-QVariantList TaskbarSettings::appearanceMonitors() const { return Nashella::platform::TaskbarRuntime::monitors(); }
-void TaskbarSettings::selectAppearanceMonitor(const QString& id) {
-    bool found = false;
-    for (const auto& entry : appearanceMonitors()) if (entry.toMap()["id"].toString() == id) found = true;
-    if (!found || pending_ || appearanceTransaction_) return;
-    selectedAppearanceMonitor_ = id;
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
-    const auto profiles = appearanceProfiles(settings);
-    const auto value = profiles.contains(id) ? profiles[id].toObject() : legacyAppearance(settings);
-    if (validAppearance(value)) {
-        edge_ = value["edge"].toString(); islands_ = value["islands"].toVariant().toBool();
-        detached_ = value["detached"].toVariant().toBool() || islands_;
-        transparency_ = value["transparency"].toVariant().toInt(); widthPercent_ = value["widthPercent"].toVariant().toInt();
-        thickness_ = detached_ ? value["thickness"].toVariant().toInt() : 48;
-        adaptToInstalledBuild(edge_, detached_, islands_, widthPercent_, thickness_);
-    }
-    emit changed();
-}
-bool TaskbarSettings::restoreSavedAppearance(bool freshSession) {
-    if (pending_ || appearanceTransaction_) { QTimer::singleShot(300, this, [this, freshSession] { restoreSavedAppearance(freshSession); }); return true; }
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
-    ++resumeEpoch_;
-    const bool appearanceRequested = settings.value("resumeAppearance", settings.contains("edge")).toBool();
-    const bool requested = appearanceRequested || settings.value("resumeComponents", appearanceRequested && !confirmedComponents_.isEmpty()).toBool();
-    if (freshSession && requested) {
-        restored_ = false;
-        bool valid = false;
-        const int previous = settings.value("recovery/unsettledAttempts", 0).toInt(&valid);
-        const int next = valid ? Nashella::taskbar::nextResumeAttempt(previous) : 0;
-        if (!next) {
-            restored_ = false;
-            status_ = QStringLiteral("Автовосстановление остановлено после двух незавершённых попыток. Сохранённые профили оставлены; примените проверенные параметры вручную.");
-            emit changed();
-            return true; // Terminal refusal: runtime must not schedule another replay.
-        }
-        settings.setValue("recovery/unsettledAttempts", next);
-        settings.sync();
-        if (settings.status() != QSettings::NoError) {
-            status_ = QStringLiteral("Не удалось записать защиту восстановления; Windows не изменена.");
-            emit changed();
-            return false;
-        }
-    }
-    const bool result = restoreSavedAppearanceImpl(freshSession);
-    if (result && restored_)armStableResume();
-    return result;
-}
-void TaskbarSettings::armStableResume() {
-        const auto epoch=++resumeEpoch_;
-        const auto owners = resumeOwners();
-        // A native ack alone does not prove Explorer survived. A new generation
-        // invalidates this single-shot callback before another replay can start.
-        QTimer::singleShot(60000, this, [this, epoch, owners] {
-            if (resumeEpoch_ != epoch || !restored_ || owners.isEmpty() || resumeOwners() != owners) return;
-            QSettings stable(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
-            stable.setValue("recovery/unsettledAttempts", 0);
-            stable.sync(); // Failure leaves the conservative persisted budget.
-        });
-}
-bool TaskbarSettings::restoreSavedAppearanceImpl(bool freshSession) {
-    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
-    restored_ = false;
-    const bool restoreAppearance=settings.value("resumeAppearance",settings.contains("edge")).toBool();
-    const bool restoreComponents=settings.value("resumeComponents",restoreAppearance && !confirmedComponents_.isEmpty()).toBool();
-    if(!restoreAppearance && !restoreComponents)return true;
-    const auto monitors = appearanceMonitors();
-    if (monitors.isEmpty()) return false;
     available_ = Nashella::platform::taskbarAutoHide().has_value();
-    if (!available_) return false;
-    QString error;
-    if(freshSession) {
-        if(!componentSession_.stop(error) || !appearance_.restore(error)){status_=error;emit changed();return false;}
-        activeComponents_.clear();appearanceComponents_.clear();legacyTrayComponents_.clear();
-        activeComponentConfiguration_.clear();activeComponentMonitor_.clear();
-    }
-    const auto confirmed=restoreComponents?confirmedComponents_:QVariantMap{};
-    if(!restoreAppearance)return replayConfirmedComponents();
-    if(!settings.contains("resumeComponents") && confirmed.size()==1 && legacyComponentConfiguration(confirmed.first().toMap()) && confirmed.first().toMap()["left"].toStringList().contains("taskview")) {
-        const bool applied=replayConfirmedComponents();
-        return applied || !sidesAvailable();
-    }
-    const auto profiles = appearanceProfiles(settings);
-    const auto fallback = legacyAppearance(settings);
-    QStringList skipped;
-    struct Target { QString device; QJsonObject value; bool primary; };
-    QList<Target> targets;
-    for (const auto& entry : monitors) {
-        const auto monitor = entry.toMap();
-        auto value = profiles.contains(monitor["id"].toString()) ? profiles[monitor["id"].toString()].toObject() : fallback;
-        if (!validAppearance(value)) { skipped.append(monitor["label"].toString()); continue; }
-        auto edge = value["edge"].toString();
-        bool requestedIslands = value["islands"].toVariant().toBool();
-        bool requestedDetached = value["detached"].toVariant().toBool() || requestedIslands;
-        if ((edge == "left" || edge == "right") && !sidesAvailable()) { value["edge"] = "bottom"; skipped.append(QStringLiteral("боковое расположение")); }
-        // Unknown builds support the native detached panel, its width and
-        // UIA-derived islands; a non-standard thickness requires the private
-        // XAML root.
-        if (requestedIslands && !islandsAvailable()) {
-            requestedIslands = false; skipped.append(QStringLiteral("стиль «Острова»"));
-        }
-        if (requestedDetached && !widthAvailable()) {
-            requestedDetached = false; requestedIslands = false;
-            value["widthPercent"] = 100; skipped.append(QStringLiteral("отдельная панель и ширина"));
-        }
-        if (requestedDetached && value["thickness"].toVariant().toInt() != 48 && !thicknessAvailable()) {
-            value["thickness"] = 48; skipped.append(QStringLiteral("толщина панели"));
-        }
-        if (!requestedDetached) { value["widthPercent"] = 100; value["thickness"] = 48; }
-        value["detached"] = requestedDetached;
-        value["islands"] = requestedIslands;
-        targets.append({monitor["device"].toString(), value, monitor["primary"].toBool()});
-    }
-    if (targets.isEmpty()) {
-        if(!confirmed.isEmpty())return replayConfirmedComponents();
-        status_ = QStringLiteral("Сохранённые параметры сейчас несовместимы; файл настроек не изменён."); emit changed(); return true;
-    }
-    std::stable_sort(targets.begin(), targets.end(), [](const Target& a, const Target& b) { return a.primary && !b.primary; });
-    // Older per-monitor profiles may contain different island dimensions.  A
-    // shared Explorer owner cannot keep that geometry coherent after one panel
-    // is rebuilt, so restore one canonical island size on every active panel.
-    const auto canonicalIsland = std::find_if(targets.cbegin(), targets.cend(), [](const Target& target) {
-        return target.value["islands"].toVariant().toBool();
-    });
-    if (canonicalIsland != targets.cend()) {
-        const auto width = canonicalIsland->value["widthPercent"];
-        const auto thickness = canonicalIsland->value["thickness"];
-        for (auto& target : targets) {
-            target.value["detached"] = true;
-            target.value["islands"] = true;
-            target.value["widthPercent"] = width;
-            target.value["thickness"] = thickness;
-        }
-    }
-    bool autoHide = settings.value("autoHide", autoHide_).toBool();
-    for (const auto& target : targets) {
-        const auto& value = target.value;
-        if (value["edge"].toString() != "bottom") autoHide = false;
-    }
-    const bool componentsCompatible = sidesAvailable() && !autoHide && std::all_of(targets.cbegin(), targets.cend(), [](const Target& target) {
-        const auto edge = target.value["edge"].toString();
-        return edge == "bottom" || edge == "top";
-    });
-    if(!componentsCompatible && !confirmed.isEmpty()) skipped.append(QStringLiteral("порядок компонентов"));
-    const auto previousHide = Nashella::platform::taskbarAutoHide();
-    if (previousHide.value_or(false) && !autoHide) Nashella::platform::requestTaskbarAutoHide(false);
-    const auto& first = targets.front().value;
-    // The baseline session captures and journals all panels before individual overrides.
-    bool ok = appearance_.apply(first["edge"].toString(), first["detached"].toVariant().toBool(), first["transparency"].toVariant().toInt(),
-        first["widthPercent"].toVariant().toInt(), first["thickness"].toVariant().toInt(), first["islands"].toVariant().toBool(), error);
-    for (const auto& target : targets) {
-        if (!ok) break;
-        auto value = target.value;
-        ok = appearance_.applyMonitor(target.device, value["edge"].toString(), value["detached"].toVariant().toBool(), value["transparency"].toVariant().toInt(),
-            value["widthPercent"].toVariant().toInt(), value["thickness"].toVariant().toInt(), value["islands"].toVariant().toBool(), error);
-    }
-    if (!ok) {
-        QString ignored; appearance_.restore(ignored);
-        if (previousHide) Nashella::platform::requestTaskbarAutoHide(*previousHide);
-        status_ = error; emit changed(); return false;
-    }
-    restored_ = true;
-    applyAutoHide(autoHide);
-    if (!skipped.isEmpty()) status_ = QStringLiteral("Некоторые настройки не применены: ") + skipped.join(", ") + QStringLiteral(".");
-    if (!::setResumeAtLogin(true)) status_ = QStringLiteral("Оформление восстановлено, но автозапуск не удалось сохранить.");
-    if(componentsCompatible && !confirmed.isEmpty() && !replayConfirmedComponents()) {
-        restored_=false;emit changed();return true; // Report partial restore without replaying a refused operation.
-    }
-    emit changed();
-    return true;
+    const auto h = Nashella::platform::taskbarAutoHide();
+    autoHide_ = h ? *h : false;
+    edge_ = "bottom";
+    resumeAtLogin_ = true;
 }
-void TaskbarSettings::applyAutoHide(bool enabled) {
-    if (pending_ || appearanceTransaction_) return;
-    const auto current = Nashella::platform::taskbarAutoHide();
-    if (current && *current == enabled) {
-        available_ = true;
-        autoHide_ = enabled;
-        status_ = QStringLiteral("Изменения применены.");
-        emit changed();
-        return;
-    }
-    if (!Nashella::platform::requestTaskbarAutoHide(enabled)) {
-        restored_ = false;
-        available_ = false;
-        status_ = QStringLiteral("Панель Windows недоступна. Изменение не применено.");
-        emit changed();
-        return;
-    }
-    pending_ = true;
-    status_ = QStringLiteral("Проверяем состояние Windows…");
-    emit changed();
-    QTimer::singleShot(250, this, [this, enabled] {
-        const auto state = Nashella::platform::taskbarAutoHide();
-        available_ = state.has_value();
-        if (state) autoHide_ = *state;
-        if (!state || *state != enabled) restored_ = false;
-        pending_ = false;
-        status_ = state && *state == enabled
-            ? QStringLiteral("Изменения применены.")
-            : QStringLiteral("Windows не приняла изменения. Предыдущие настройки сохранены.");
-        emit changed();
+
+TaskbarSettings::~TaskbarSettings() = default;
+
+QVariantList TaskbarSettings::appearanceMonitors() const {
+    return Nashella::platform::TaskbarRuntime::monitors();
+}
+
+void TaskbarSettings::selectAppearanceMonitor(const QString& id) {
+    // Global settings mode: monitor selection removed from UI; keep API no-op-safe.
+    Q_UNUSED(id);
+}
+
+void TaskbarSettings::armStableResume() {
+    const quint64 epoch = ++resumeEpoch_;
+    QTimer::singleShot(4000, this, [this, epoch] {
+        if (epoch != resumeEpoch_ || !restored_) return;
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
+        if (!settings.value("resumeAppearance", false).toBool() && confirmedComponents_.isEmpty()) return;
+        (void)::setResumeAtLogin(true);
     });
 }
 
-void TaskbarSettings::apply(const QString& edge, bool detached, int transparency, bool autoHide, int widthPercent, int thickness, bool islands) {
-    if (pending_ || appearanceTransaction_) return;
-    if (islands) detached = true;
-    if (!detached) thickness = 48;
-    if (thickness < 48 || thickness > 96 || (islands && !islandsAvailable())) {
-        status_ = QStringLiteral("Недопустимый размер или модуль островков недоступен для этой сборки Windows.");
-        emit changed(); return;
-    }
-    if (thickness != 48 && !thicknessAvailable()) {
-        status_ = QStringLiteral("Изменение толщины панели требует проверенной сборки Windows; доступна толщина 48 px.");
-        emit changed(); return;
-    }
-    if ((edge == "left" || edge == "right") && !sidesAvailable()) {
-        status_ = QStringLiteral("Боковое расположение поддерживается только на проверенной сборке Windows; сверху и снизу доступно.");
-        emit changed(); return;
-    }
-    if (widthPercent < 40 || widthPercent > 100 || (detached && !widthAvailable())) {
-        status_ = QStringLiteral("Отдельный вид и изменение ширины недоступны для этой сборки Windows.");
-        emit changed(); return;
-    }
-    if (autoHide && edge != "bottom") {
-        status_ = QStringLiteral("На этой сборке автоскрытие доступно только снизу.");
-        emit changed(); return;
-    }
-    if (edge != "bottom" && edge != "top" && edge != "left" && edge != "right") return;
-    if (transparency < 0 || transparency > 100) return;
-    const bool componentsCompatible = sidesAvailable() && (edge == "bottom" || edge == "top") && !autoHide;
+void TaskbarSettings::applyAutoHide(bool enabled) {
+    if (pending_ || applying_ || appearanceTransaction_) return;
+    apply(edge_, detached_, transparency_, enabled, widthPercent_, thickness_, islands_);
+}
+
+bool TaskbarSettings::restoreSavedAppearance(bool freshSession) {
+    Q_UNUSED(freshSession);
+    return restoreSavedAppearanceImpl(freshSession);
+}
+
+bool TaskbarSettings::restoreSavedAppearanceImpl(bool freshSession) {
+    Q_UNUSED(freshSession);
+    if (pending_ || applying_ || appearanceTransaction_) return false;
     QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
-    const QStringList keys{"appearanceProfilesV1", "edge", "detached", "transparency", "widthPercent", "thickness", "islands", "autoHide", "resumeAppearance", "resumeComponents", "confirmedComponentV1", "confirmedComponentsV2"};
-    const auto currentProfiles = appearanceProfiles(settings);
-    const auto fallbackProfile = legacyAppearance(settings);
-    const auto target=selectedAppearanceMonitor_;
-    QString device;bool primary=false;
-    for(const auto& entry:appearanceMonitors())if(entry.toMap()["id"].toString()==target) {
-        device=entry.toMap()["device"].toString();primary=entry.toMap()["primary"].toBool();
+    confirmedComponents_ = readConfirmedComponents(settings);
+    auto profiles = appearanceProfiles(settings);
+    const auto legacy = legacyAppearance(settings);
+    const auto mons = appearanceMonitors();
+    if (profiles.isEmpty() && validAppearance(legacy)) {
+        for (const auto& e : mons) profiles.insert(e.toMap()["id"].toString(), legacy);
     }
-    auto profiles=currentProfiles;
-    if(device.isEmpty() || (!profiles.contains(target) && profiles.size()>=16)) {
-        status_=QStringLiteral("Монитор недоступен или превышен предел сохранённых профилей.");emit changed();return;
+    const QString primaryId = [&]{
+        for (const auto& e : mons) if (e.toMap()["primary"].toBool()) return e.toMap()["id"].toString();
+        return mons.isEmpty() ? QString() : mons.first().toMap()["id"].toString();
+    }();
+    QJsonObject source;
+    if (!primaryId.isEmpty() && profiles.contains(primaryId) && validAppearance(profiles.value(primaryId).toObject())) source = profiles.value(primaryId).toObject();
+    else {
+        for (auto it = profiles.begin(); it != profiles.end(); ++it) if (validAppearance(it.value().toObject())) { source = it.value().toObject(); break; }
     }
-    const auto oldHide=Nashella::platform::taskbarAutoHide();
-    if(!oldHide){status_=QStringLiteral("Не удалось прочитать состояние панели до изменения.");emit changed();return;}
-    if(autoHide && !activeComponents_.isEmpty()) {
-        status_=QStringLiteral("Автоскрытие пока несовместимо с активным переносом компонентов.");emit changed();return;
+    if (!source.isEmpty()) {
+        QString edge = source["edge"].toString("bottom");
+        bool detached = source["detached"].toBool(false);
+        bool islands = source["islands"].toBool(false);
+        int transparency = qBound(0, source["transparency"].toInt(35), 100);
+        int widthPercent = qBound(40, source["widthPercent"].toInt(100), 100);
+        int thickness = qBound(48, source["thickness"].toInt(48), 96);
+        adaptToInstalledBuild(edge, detached, islands, widthPercent, thickness);
+        const bool autoHide = settings.value("autoHide", false).toBool();
+        // Apply globally (no monitor selector).
+        apply(edge, detached, transparency, autoHide, widthPercent, thickness, islands);
+    } else {
+        (void)replayConfirmedComponents();
     }
+    if (restored_ || !confirmedComponents_.isEmpty()) armStableResume();
+    return restored_ || !confirmedComponents_.isEmpty();
+}
+
+void TaskbarSettings::apply(const QString& edge, bool detached, int transparency, bool autoHide, int widthPercent, int thickness, bool islands) {
+    if (pending_ || applying_ || appearanceTransaction_) return;
+    applying_ = true;
+    emit changed();
+    struct FinishGuard { TaskbarSettings* self; ~FinishGuard(){ if(self->applying_){ self->applying_=false; emit self->changed(); } } } finish{this};
+
+    if (islands) detached = true;
+    if (!detached) { widthPercent = 100; thickness = 48; }
+    if (!available_) { status_ = QStringLiteral("Windows taskbar is unavailable."); applying_ = false; emit changed(); return; }
+    if (!Nashella::platform::TaskbarModuleSession::available() && (detached || islands || widthPercent != 100 || thickness != 48 || edge != "bottom")) {
+        status_ = QStringLiteral("This Windows build does not support the selected taskbar style."); applying_ = false; emit changed(); return;
+    }
+    if ((edge == "left" || edge == "right") && !Nashella::platform::TaskbarModuleSession::layoutAvailable()) {
+        status_ = QStringLiteral("Vertical taskbar position is not supported on this Windows build."); applying_ = false; emit changed(); return;
+    }
+
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
+    const QStringList keys{"appearanceProfilesV1","edge","detached","transparency","widthPercent","thickness","islands","autoHide","resumeAppearance"};
     QVariantMap previous;
-    for(const auto& key:keys)if(settings.contains(key))previous.insert(key,settings.value(key));
-    const auto oldActive=activeComponents_;
-    auto layouts=oldActive;
-    const bool resumeComponents=settings.value("resumeComponents",settings.value("resumeAppearance",settings.contains("edge")).toBool() && !confirmedComponents_.isEmpty()).toBool();
-    if(resumeComponents && confirmedComponents_.contains(target))layouts.insert(target,confirmedComponents_[target]);
-    const bool hadAppearance=appearance_.nativeSessionActive();
-    const bool migrating=!hadAppearance && componentSession_.running();
-    QScopedValueRollback<bool> transaction(appearanceTransaction_,true);
-    QString error;bool styleTouched=false,hideTouched=false;
-    std::optional<Nashella::platform::TaskbarProfile> priorProfile;
-    const auto changeHide=[&](bool requested) {
-        if(!Nashella::platform::requestTaskbarAutoHide(requested))return false;
-        pending_=true;
-        bool confirmed=false;
-        { // Confirm immediately first; identical checks/bound, minus one 10 ms wait.
-            const auto measured=Nashella::platform::taskbarAutoHide();
-            confirmed=measured && *measured==requested;
-        }
-        for(int elapsed=0;elapsed<250 && !confirmed;elapsed+=10) {
-            QEventLoop wait;QTimer::singleShot(10,&wait,&QEventLoop::quit);wait.exec();
-            const auto measured=Nashella::platform::taskbarAutoHide();
-            confirmed=measured && *measured==requested;
-        }
-        pending_=false;
-        return confirmed;
-    };
-    const auto replay=[&](const QVariantMap& requested) {
-        bool ok=true;
-        for(auto i=requested.begin();i!=requested.end();++i) {
-            if(applyNativeComponents(i.key(),i.value().toMap()))activeComponents_.insert(i.key(),i.value());
-            else {activeComponents_.remove(i.key());ok=false;}
-        }
-        return ok;
-    };
-    const auto restore=[&] {
-        bool ok=true;QString rollback;
-        if(!hadAppearance) {
-            ok=appearance_.restore(rollback);
-            activeComponents_.clear();appearanceComponents_.clear();legacyTrayComponents_.clear();
-            if(ok)ok=replay(oldActive);
-        } else {
-            if(styleTouched && priorProfile) {
-                const auto& p=*priorProfile;
-                if(!appearance_.placeComponents("slots "+device.toLatin1()+" reset\n",device,rollback))ok=false;
-                if(!appearance_.applyMonitor(device,p.edge,p.detached,p.transparency,p.widthPercent,p.thickness,p.islands,rollback))ok=false;
-            }
-            if(oldActive.contains(target)) {
-                if(!replay(QVariantMap{{target,oldActive[target]}}))ok=false;
-            } else activeComponents_.remove(target);
-        }
-        if(hideTouched && !changeHide(*oldHide))ok=false;
-        if(activeComponentMonitor_==target) {
-            activeComponentConfiguration_=activeComponents_.value(target).toMap();
-            if(activeComponentConfiguration_.isEmpty())activeComponentMonitor_.clear();
-        }
-        return ok;
-    };
-    const auto refuse=[&](const QString& reason) {
-        const bool restored=restore();
-        status_=restored?reason+QStringLiteral(" Повторное применение выполнено."):
-            reason+QStringLiteral(" Повтор не завершился; текущее состояние не подтверждено.");
+    for (const auto& key : keys) if (settings.contains(key)) previous.insert(key, settings.value(key));
+    auto profiles = appearanceProfiles(settings);
+    const bool hadAppearance = restored_;
+
+    auto refuse = [&](const QString& message) {
+        for (const auto& key : keys) if (previous.contains(key)) settings.setValue(key, previous[key]); else settings.remove(key);
+        settings.sync();
+        status_ = message;
+        applying_ = false;
         emit changed();
     };
-    if(migrating) {
-        if(!componentSession_.stop(error)){status_=error;emit changed();return;}
-        activeComponents_.clear();appearanceComponents_.clear();legacyTrayComponents_.clear();
-    }
-    if(!appearance_.prepare(error)){refuse(error);return;}
-    priorProfile=appearance_.monitorProfile(device);
-    if(!priorProfile) {refuse(QStringLiteral("Исходное оформление выбранной панели нельзя точно представить для отката."));return;}
-    if (hadAppearance) {
-        if (sidesAvailable()) {
-            const auto toReset = componentsCompatible ? QStringList{target} : oldActive.keys();
-            for (const auto& monitor : toReset)
-                if (oldActive.contains(monitor) && !resetNativeComponents(monitor)) { refuse(status_); return; }
+
+    appearanceTransaction_ = true;
+    QScopedValueRollback<bool> tx(appearanceTransaction_, true);
+    QString error;
+    const auto oldHide = Nashella::platform::taskbarAutoHide();
+    bool hideTouched = false;
+
+    const auto mons = appearanceMonitors();
+    if (mons.isEmpty()) { refuse(QStringLiteral("Taskbar monitor not found.")); return; }
+
+    if (autoHide && !activeComponents_.isEmpty()) { refuse(QStringLiteral("Auto-hide is incompatible with custom taskbar components.")); return; }
+
+    const auto restore = [&]() {
+        QString rollback;
+        if (!hadAppearance) {
+            (void)appearance_.restore(rollback);
+            (void)replayConfirmedComponents();
         } else {
-            // A Windows update can invalidate the private XAML adapter while a
-            // previous session was active. Explorer has already rebuilt its own
-            // default layout, so only stale bookkeeping remains to clear.
-            activeComponents_.clear();appearanceComponents_.clear();legacyTrayComponents_.clear();
+            if (!previous.isEmpty()) {
+                const auto pe = previous.value("edge", edge_).toString();
+                const bool pd = previous.value("detached", detached_).toBool();
+                const int pt = previous.value("transparency", transparency_).toInt();
+                const int pw = previous.value("widthPercent", widthPercent_).toInt();
+                const int pth = previous.value("thickness", thickness_).toInt();
+                const bool pi = previous.value("islands", islands_).toBool();
+                (void)appearance_.apply(pe, pd, pt, pw, pth, pi, rollback);
+            }
+            if (hideTouched && oldHide) (void)Nashella::platform::requestTaskbarAutoHide(*oldHide);
+            (void)replayConfirmedComponents();
         }
+        for (const auto& key : keys) if (previous.contains(key)) settings.setValue(key, previous[key]); else settings.remove(key);
+        settings.sync();
+    };
+
+    if (oldHide && *oldHide != autoHide) {
+        hideTouched = true;
+        if (!changeHide(autoHide)) { restore(); refuse(QStringLiteral("Windows did not confirm auto-hide change.")); return; }
     }
-    if(*oldHide!=autoHide) {
-        hideTouched=true;
-        if(!changeHide(autoHide)){refuse(QStringLiteral("Windows не подтвердила автоскрытие."));return;}
-    }
-    styleTouched=true;
-    if(!appearance_.apply(edge,detached,transparency,widthPercent,thickness,islands,error)){refuse(error);return;}
-    QVariantMap toReplay;
-    if(componentsCompatible) {
-        if(migrating)toReplay=layouts;
-        else if(layouts.contains(target))toReplay.insert(target,layouts[target]);
-    }
-    if(!replay(toReplay)){refuse(status_.isEmpty()?QStringLiteral("Не удалось применить сохранённые компоненты панели."):status_);return;}
+
+    // Global settings: apply the same style to all monitors/taskbars.
+    if (!appearance_.apply(edge, detached, transparency, widthPercent, thickness, islands, error)) { restore(); refuse(error); return; }
+
     const QJsonObject value{{"edge",edge},{"detached",detached},{"transparency",transparency},
         {"widthPercent",widthPercent},{"thickness",thickness},{"islands",islands}};
-    for (const auto& entry : appearanceMonitors()) profiles[entry.toMap()["id"].toString()]=value;
-    settings.setValue("appearanceProfilesV1",QJsonDocument(profiles).toJson(QJsonDocument::Compact));
-    if(primary)for(auto i=value.begin();i!=value.end();++i)settings.setValue(i.key(),i.value().toVariant());
-    settings.setValue("autoHide",autoHide);settings.setValue("resumeAppearance",true);settings.sync();
-    if(settings.status()!=QSettings::NoError) {
-        for(const auto& key:keys)if(previous.contains(key))settings.setValue(key,previous[key]);else settings.remove(key);
-        settings.sync();refuse(QStringLiteral("Не удалось сохранить настройки."));return;
-    }
-    edge_=edge;detached_=detached;transparency_=transparency;widthPercent_=widthPercent;thickness_=thickness;islands_=islands;autoHide_=autoHide;
-    if(activeComponentMonitor_==target)activeComponentConfiguration_=activeComponents_.value(target).toMap();
-    restored_=true;
+    for (const auto& entry : mons) profiles[entry.toMap()["id"].toString()] = value;
+    settings.setValue("appearanceProfilesV1", QJsonDocument(profiles).toJson(QJsonDocument::Compact));
+    for (auto it = value.begin(); it != value.end(); ++it) settings.setValue(it.key(), it.value().toVariant());
+    settings.setValue("autoHide", autoHide);
+    settings.setValue("resumeAppearance", true);
+    settings.setValue("resumeComponents", settings.value("resumeComponents", false).toBool() || !confirmedComponents_.isEmpty());
+    settings.sync();
+    if (settings.status() != QSettings::NoError) { restore(); refuse(QStringLiteral("Failed to save settings.")); return; }
+
+    edge_ = edge; detached_ = detached; transparency_ = transparency; widthPercent_ = widthPercent; thickness_ = thickness; islands_ = islands; autoHide_ = autoHide;
+    restored_ = true;
+    status_.clear();
     armStableResume();
-    status_=::setResumeAtLogin(true)?(componentsCompatible
-        ? QStringLiteral("Оформление и макет панели применены.")
-        : !sidesAvailable() && !confirmedComponents_.isEmpty()
-            ? QStringLiteral("Оформление применено. Перенос компонентов недоступен для этой сборки Windows; состав панели можно просмотреть.")
-            : QStringLiteral("Оформление применено; макет панели будет восстановлен позже.")): 
-        QStringLiteral("Настройки сохранены, но автозапуск не удалось записать.");
+    applying_ = false;
     emit changed();
 }
+
 bool TaskbarSettings::widthAvailable() const { return Nashella::platform::TaskbarModuleSession::available(); }
 bool TaskbarSettings::sidesAvailable() const { return Nashella::platform::TaskbarModuleSession::layoutAvailable(); }
 bool TaskbarSettings::islandsAvailable() const { return Nashella::platform::TaskbarModuleSession::available(); }
 bool TaskbarSettings::thicknessAvailable() const { return Nashella::platform::TaskbarModuleSession::available(); }
 void TaskbarSettings::resetAppearance() {
-    if (pending_ || appearanceTransaction_) return;
+    if (pending_ || applying_ || appearanceTransaction_) return;
     if (!resetComponentLayout()) return;
     QString error;
     if (appearance_.restore(error)) {
@@ -585,7 +358,7 @@ QVariantMap TaskbarSettings::componentDraft(const QString& monitor) const {
         for (const auto& entry : layoutMonitors()) if (entry.toMap()["id"].toString() == monitor) label = entry.toMap()["label"].toString();
         int matches = 0;
         for (const auto screen : QGuiApplication::screens()) if (screen->name() == label) ++matches;
-        if (matches == 1) for (const auto screen : QGuiApplication::screens()) if (screen->name() == label) draft = all.value(monitorId(screen)).toObject().toVariantMap();
+        if (matches == 1) for (const auto screen : QGuiApplication::screens()) if (screen->name() == label) draft = all.value(::monitorId(screen)).toObject().toVariantMap();
     }
     return validDraft(draft) ? draft : QVariantMap{};
 }
@@ -761,7 +534,7 @@ bool TaskbarSettings::resetNativeComponents(const QString& monitor) {
     appearanceComponents_.remove(monitor);legacyTrayComponents_.remove(monitor);return true;
 }
 bool TaskbarSettings::applyComponentConfiguration(const QString& monitor,const QVariantMap& configuration) {
-    if(appearanceTransaction_)return false;
+    if(appearanceTransaction_ || applying_)return false;
     if(!supportedComponentConfiguration(configuration)){status_=QStringLiteral("Недопустимая конфигурация компонентов.");emit changed();return false;}
     auto proposed=confirmedComponents_;proposed.insert(monitor,configuration);
     if(proposed.size()>16 || QJsonDocument(QJsonObject::fromVariantMap(proposed)).toJson(QJsonDocument::Compact).size()>65536)return false;
@@ -806,7 +579,7 @@ bool TaskbarSettings::applyComponentConfiguration(const QString& monitor,const Q
 bool TaskbarSettings::restoreComponentConfiguration(const QString& monitor) {
     bool found = false;
     for (const auto& entry : layoutMonitors()) if (entry.toMap().value("id").toString() == monitor) found = true;
-    if (!found || pending_ || appearanceTransaction_) return false;
+    if (!found || pending_ || applying_ || appearanceTransaction_) return false;
     QSettings settings(QSettings::IniFormat, QSettings::UserScope, "NashellaShell", "Taskbar");
     const bool confirmedTarget=confirmedComponents_.contains(monitor);
     if (activeComponents_.contains(monitor) && !resetNativeComponents(monitor)) {
@@ -818,7 +591,7 @@ bool TaskbarSettings::restoreComponentConfiguration(const QString& monitor) {
     for (const auto& entry : layoutMonitors()) if (entry.toMap()["id"].toString() == monitor) label = entry.toMap()["label"].toString();
     int matchingScreens = 0;
     for (const auto screen : QGuiApplication::screens()) if (screen->name() == label) ++matchingScreens;
-    if (matchingScreens == 1) for (const auto screen : QGuiApplication::screens()) if (screen->name() == label) all.remove(monitorId(screen));
+    if (matchingScreens == 1) for (const auto screen : QGuiApplication::screens()) if (screen->name() == label) all.remove(::monitorId(screen));
     activeComponents_.remove(monitor);confirmedComponents_.remove(monitor);
     if(activeComponentMonitor_==monitor){activeComponentMonitor_.clear();activeComponentConfiguration_.clear();}
     const bool persisted=persistConfirmedComponents();

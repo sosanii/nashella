@@ -161,10 +161,12 @@ int main(int argc, char* argv[]) {
     if (!smoke) Nashella::platform::TaskbarRuntime::writeRestoreReport(false, QStringLiteral("Ожидание Explorer, восстановление после запуска."));
     if (!smoke && !runtime.start([&] {
         restorationAttempted = true;
-        const bool handled = taskbarSettings.restoreSavedAppearance();
-        restorationSucceeded = taskbarSettings.savedAppearanceRestored();
-        Nashella::platform::TaskbarRuntime::writeRestoreReport(restorationSucceeded, taskbarSettings.status());
-        return handled;
+        QTimer::singleShot(200, &taskbarSettings, [&] {
+            const bool handled = taskbarSettings.restoreSavedAppearance();
+            restorationSucceeded = taskbarSettings.savedAppearanceRestored();
+            Nashella::platform::TaskbarRuntime::writeRestoreReport(restorationSucceeded, taskbarSettings.status());
+        });
+        return true;
     })) {
         QTextStream(stderr) << "Explorer lifecycle hooks unavailable.\n";
         return 1;
